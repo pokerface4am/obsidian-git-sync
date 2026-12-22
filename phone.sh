@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Obsidian + Git 手机同步，一次装好（安卓 Termux 用）
 # 用法：bash phone.sh [仓库名]      仓库名不写就是 my-notes
-# 可以重复运行。它只新建文件夹和同步脚本，不会删除或覆盖你的笔记。
+# 可以重复运行，不会删除或覆盖你的笔记。
 
 main() {
   REPO="${1:-my-notes}"
@@ -46,6 +46,9 @@ main() {
 
   say "3/6 登录 GitHub"
   if ! gh auth status -h github.com >/dev/null 2>&1; then
+    if [ -s ~/.gitconfig ] && [ ! -e ~/.gitconfig.bak ]; then
+      cp ~/.gitconfig ~/.gitconfig.bak && echo "你原来的 Git 设置备份在 ~/.gitconfig.bak"
+    fi
     gh auth setup-git -h github.com --force
     echo "下面会出现一个 8 位验证码（像 AB12-CD34 这样），先记下来。"
     echo "再按回车，会打开浏览器，登录 GitHub 后把验证码填进去。"
@@ -56,43 +59,49 @@ main() {
   gh auth setup-git -h github.com
   read -r LOGIN ID < <(gh api user --jq '"\(.login) \(.id)"')
   [ -n "$ID" ] || die "连不上 GitHub"
-  git config --global user.name >/dev/null || git config --global user.name "$LOGIN"
-  git config --global user.email >/dev/null || git config --global user.email "$ID+$LOGIN@users.noreply.github.com"
   echo "已登录：$LOGIN"
 
   say "4/6 把笔记拉到手机"
-  git config --global --get-all safe.directory | grep -qxF "$DIR" || git config --global --add safe.directory "$DIR"
-  if [ -d "$DIR/.git" ]; then
+  TMP="$DIR.tmp"
+  for d in "$DIR" "$TMP"; do
+    git config --global --get-all safe.directory | grep -qxF "$d" || git config --global --add safe.directory "$d"
+  done
+  if [ -f "$DIR/.git/index" ]; then
+    ! grep -qs 'filter=git-crypt' "$DIR/.gitattributes" || [ -e "$DIR/.git/git-crypt/keys/default" ] ||
+      die "$REPO 还没解锁。把 Documents 里的这个文件夹改个名，再运行一次"
     echo "手机上已经有了，跳过"
   else
     [ -z "$(ls -A "$DIR" 2>/dev/null)" ] || die "手机的 Documents 里已经有一个叫 $REPO 的文件夹，先把它改个名"
-    gh repo view "$LOGIN/$REPO" --json name >/dev/null 2>&1 || die "$LOGIN 的 GitHub 上没找到 $REPO 这个仓库，先把电脑那边的步骤做完"
-    git clone "https://github.com/$LOGIN/$REPO.git" "$DIR" || die "笔记没下载下来，多半是网络问题"
-  fi
-
-  # 加密过的仓库要先解锁
-  if grep -qs 'filter=git-crypt' "$DIR/.gitattributes" && [ ! -e "$DIR/.git/git-crypt/keys/default" ]; then
-    say "解锁加密的笔记"
-    command -v git-crypt >/dev/null || pkg install -y git-crypt </dev/null || die "git-crypt 没装上，多半是网络问题"
-    [ -z "$(git -C "$DIR" status --porcelain -uno)" ] || die "$REPO 里有没同步的改动，先不解锁，免得盖掉。把这个文件夹改个名，再运行一次"
-    KEY="$SD/Download/notes.key"
-    until [ -f "$KEY" ]; do
-      echo "没找到密钥。把电脑上的 notes.key 拷到手机的 Download（下载）文件夹"
-      read -r -p "拷好以后按回车（想先退出就按 CTRL 再按 C）"
-    done
-    if ! (cd "$DIR" && git-crypt unlock "$KEY"); then
-      # 退回没解锁的样子，下次运行可以换一把密钥再试
-      (cd "$DIR" && rm -rf .git/git-crypt && git config --remove-section filter.git-crypt
-       git config --remove-section diff.git-crypt; git checkout -q -f HEAD -- .) 2>/dev/null
-      die "这把密钥打不开 $REPO，看看是不是拷错了文件"
+    gh repo view "$LOGIN/$REPO" --json name >/dev/null 2>&1 || die "$LOGIN 的 GitHub 上没找到 $REPO 这个仓库。先把电脑那边的步骤做完；做完了还这样，就是网络断了，或者登录的不是电脑上那个账号"
+    # 先下载到临时文件夹，下载、解锁都成功了才改成正式名字。中途断了，下次从头再来
+    [ ! -e "$TMP" ] || [ -d "$TMP/.git" ] || die "手机的 Documents 里有一个叫 $REPO.tmp 的文件夹，先把它改个名"
+    rm -rf "$TMP"
+    git clone "https://github.com/$LOGIN/$REPO.git" "$TMP" ||
+      die "笔记没下载完整。上面的英文里有 too long，是文件名太长（手机上大约 80 个汉字），在电脑上改短再同步；有 No space，是手机存储满了；都没有，多半是网络断了"
+    if grep -qs 'filter=git-crypt' "$TMP/.gitattributes"; then
+      say "解锁加密的笔记"
+      command -v git-crypt >/dev/null || pkg install -y git-crypt </dev/null || die "git-crypt 没装上，多半是网络问题"
+      KEY="$SD/Download/notes.key"
+      until [ -f "$KEY" ]; do
+        echo "没找到密钥。把电脑上的 notes.key 拷到手机的 Download（下载）文件夹"
+        read -r -p "拷好以后按回车（想先退出就按 CTRL 再按 C）" || die "没有找到密钥"
+      done
+      (cd "$TMP" && git-crypt unlock "$KEY") || die "这把密钥打不开 $REPO，看看是不是拷错了文件"
     fi
-    rm -f "$KEY"
-    echo "解锁成功，Download 里的密钥已经删掉。电脑上的那份要留好"
+    rmdir "$DIR" 2>/dev/null
+    mv "$TMP" "$DIR" || die "没法建 $REPO 文件夹，看看手机存储是不是满了"
+    [ -z "$KEY" ] || { rm -f "$KEY"; echo "解锁成功，Download 里的密钥已经删掉。电脑上的那份要留好"; }
   fi
+  # 只写进这一个仓库，用 GitHub 给的隐私邮箱
+  git -C "$DIR" config user.name "$LOGIN"
+  git -C "$DIR" config user.email "$ID+$LOGIN@users.noreply.github.com"
 
   say "5/6 写同步脚本"
   mkdir -p ~/.shortcuts
-  { printf '#!/data/data/com.termux/files/usr/bin/bash\nDIR=%q\n' "$DIR"; sync_script; } > ~/.shortcuts/sync.sh
+  if [ -e ~/.shortcuts/sync.sh ] && ! grep -q 'obsidian-git-sync' ~/.shortcuts/sync.sh; then
+    mv ~/.shortcuts/sync.sh ~/sync.sh.bak && echo "你原来的 sync.sh 挪到了 ~/sync.sh.bak"
+  fi
+  { printf '#!/data/data/com.termux/files/usr/bin/bash\n# obsidian-git-sync\nDIR=%q\n' "$DIR"; sync_script; } > ~/.shortcuts/sync.sh
   chmod 700 ~/.shortcuts ~/.shortcuts/sync.sh
   echo "好了"
 
@@ -117,40 +126,77 @@ main() {
 sync_script() {
   cat <<'EOF'
 stop() { printf '\n%s按回车关闭' "$1"; read -r; exit 1; }
+SAFE="你写的内容都还在手机里，别删笔记文件夹，也别卸载 Termux。"
 cd "$DIR" || stop "找不到笔记文件夹。"
+[ -f .git/index ] || stop "笔记没有下载完整，先别在这里写东西。把安装那一行再粘一次。"
+if command -v flock >/dev/null; then
+  exec 9>>~/.obsidian-git-sync.lock
+  flock -n 9 || stop "上一次同步还没结束，等那个窗口关掉再点。"
+  rm -f .git/index.lock   # 没有别的同步在跑，这是上次中断留下的
+fi
+export GIT_TERMINAL_PROMPT=0
 locked=0; [ -d .git/git-crypt ] && locked=1
+[ $locked = 1 ] || ! grep -qs 'filter=git-crypt' .gitattributes || stop "这份笔记还没解锁，现在同步会把新写的内容原样传上去。把安装那一行再粘一次。"
 echo "正在同步，等出现「同步完成」再关……"
 
-# 加密以后，空笔记会卡住同步，先补一个换行
-[ $locked = 1 ] && find . -name '*.md' -empty -exec sh -c 'echo > "$1"' _ {} \;
+# 把另一台的版本存成一份不重名的文件
+keep() {
+  local d=. b="${1##*/}" e= i= n
+  case "$1" in */*) d="${1%/*}" ;; esac
+  case "$b" in ?*.*) e=".${b##*.}"; b="${b%.*}" ;; esac
+  n="$d/$b-另一台$e"
+  while [ -e "$n" ]; do i=$((${i:-1} + 1)); n="$d/$b-另一台$i$e"; done
+  git cat-file --filters --path="$1" ":3:$1" > "$n" && git add -- "$n" "$1" ||
+    { rm -f "$n"; stop "另一台的版本没存下来，看看手机存储是不是满了。$SAFE"; }
+}
 
-git add -A
-if [ -f .git/MERGE_HEAD ] || ! git diff --cached --quiet; then
-  git commit -q -m "phone $(date '+%m-%d %H:%M')"
-fi
-
-if ! git pull --no-rebase --no-edit; then
+# 处理冲突。$1=again 表示接着上次没弄完的
+resolve() {
+  local both f marks= pairs=
   both=$(git -c core.quotepath=false diff --name-only --diff-filter=U)
-  [ -n "$both" ] || stop "没拉下来，多半是没连上 GitHub。你写的内容已经存在手机里，网好了再点一次。"
-  notes=
+  [ -n "$both" ] || return 1
   while IFS= read -r f; do
     case "$f" in
-      .obsidian/*) git checkout -q --theirs -- "$f" ;;   # 界面设置以电脑为准
-      *) notes="$notes$f"$'\n'
-         # 加密的笔记没法自动合并：另一台的版本另存一份，两份都留
-         [ $locked = 1 ] && git cat-file -e ":3:$f" 2>/dev/null &&
-           git cat-file blob ":3:$f" | git-crypt smudge > "${f%.*}-另一台.${f##*.}" ;;
+      .obsidian/*) git checkout -q --theirs -- "$f" 2>/dev/null; continue ;;   # 界面设置以电脑为准
     esac
+    if grep -q '^<<<<<<< ' "$f" 2>/dev/null; then marks="$marks$f"$'\n'
+    elif [ "$1" = again ] && [ $locked = 0 ]; then :   # 上次的三行符号已经删掉了
+    elif git cat-file -e ":2:$f" 2>/dev/null && git cat-file -e ":3:$f" 2>/dev/null; then
+      keep "$f"; pairs="$pairs$f"$'\n'   # 加密的笔记、图片没法合并，两份都留
+    fi
   done <<< "$both"
-  if [ -n "$notes" ] && [ $locked = 0 ]; then
-    printf '\n两边改了同一处：\n%s' "$notes"
-    stop "打开它，留下要的内容，删掉 <<<<<<< ======= >>>>>>> 这三行，再点一次同步。"
-  fi
-  git add -A && git commit -q -m "keep both"
-  [ -n "$notes" ] && printf '\n两边改了同一篇，两份都留下了（多出来的叫「原名-另一台」）：\n%s' "$notes" && sleep 4
+  [ -z "$pairs" ] || { printf '\n两边改了同一篇，两份都留下了（多出来的叫「原名-另一台」）：\n%s' "$pairs"; sleep 4; }
+  [ -z "$marks" ] || { printf '\n两边改了同一处：\n%s' "$marks"
+    stop "打开它，留下要的内容，删掉 <<<<<<< ======= >>>>>>> 这三行，再点一次同步。"; }
+}
+[ -f .git/MERGE_HEAD ] && resolve again
+
+# 加密以后，空文件会卡住同步，先补一个换行
+[ $locked = 1 ] && find . \( -path ./.git -o -path ./.obsidian \) -prune -o -type f -empty -exec sh -c 'echo >> "$1"' _ {} \;
+
+# 超过 100 MB 的文件 GitHub 不收，存进去以后就再也推不上去了
+big=$(find . \( -path ./.git -o -path ./.trash \) -prune -o -type f -size +102400k -print)
+[ -z "$big" ] || stop "这个文件超过 100 MB，GitHub 不收。先把它移到笔记文件夹外面，再点一次：
+$big
+"
+
+git add -A || stop "有文件存不进去，原因是上面的英文。$SAFE"
+gone=$(git diff --cached --name-only --diff-filter=D | wc -l)
+if [ "$gone" -gt 10 ]; then
+  printf '\n这次会从电脑和 GitHub 上也删掉 %s 个文件。\n' "$gone"
+  read -r -p "是你自己删的，就输入 y 再回车；不是，直接回车：" a
+  [ "$a" = y ] || { git reset -q; stop "没有同步，电脑和 GitHub 上的都没动。"; }
+fi
+if [ -f .git/MERGE_HEAD ] || ! git diff --cached --quiet; then
+  git commit -q -m "phone $(date '+%m-%d %H:%M')" 9>&- || stop "没存上，原因是上面的英文。$SAFE"
 fi
 
-git push -q || stop "没推上去。你写的内容已经存在手机里，网好了再点一次。"
+if ! git pull --no-rebase --no-edit 9>&-; then
+  resolve || stop "没拉下来，多半是没连上 GitHub，网好了再点一次。网没问题还这样，就把上面的英文截图去问。$SAFE"
+  git add -A && git commit -q -m "keep both" 9>&- || stop "没存上，原因是上面的英文。$SAFE"
+fi
+
+git push -q || stop "没推上去，网好了再点一次。网没问题还这样，就把上面的英文截图去问。$SAFE"
 echo; echo "同步完成"; sleep 2
 EOF
 }
